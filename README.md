@@ -1,325 +1,243 @@
-# Canvasly — real-time collaborative whiteboard
+# Canvasly
 
-> **One line:** A Figma-lite whiteboard where multiple users draw together on an infinite canvas with **conflict-free** concurrent edits, **sub-100ms** sync, **offline-first** behaviour, and per-user undo that never touches your teammate's work. Built with Yjs (CRDT), a custom Node WebSocket relay, and HTML Canvas 2D rendering at 60fps.
+A real-time collaborative whiteboard: several people draw on one infinite canvas, their edits merge without conflicts, and the board keeps working offline.
 
-```
-   Next.js 15 + NextAuth (web)            Node ws + Yjs (realtime)        Postgres (Neon)
-            │                                       │                              │
-            │      WSS (short-lived JWT)            │       snapshots +            │
-            ▼      ─────────────────────────────►   ▼       update_log (bytea)     ▼
-   ┌──────────────────────────────────────────────────────────────────────────────────┐
-   │ Yjs CRDT · awareness presence · canvas renderer · offline IndexedDB · per-user  │
-   │ undo · 12-tool toolbar · minimap · snap guides · comments · reactions · export  │
-   └──────────────────────────────────────────────────────────────────────────────────┘
-```
+Canvasly is a TypeScript monorepo with three parts: a Next.js app (UI, auth, room API), a small Node WebSocket server that syncs Yjs documents, and a shared package with the database schema, validation and JWT helpers. The hard part is distributed state. Many clients edit the same document over unreliable connections, so the app uses a CRDT (Yjs) instead of last-write-wins. It also gives each user an undo stack that never touches other people's edits, and it enforces read-only access inside the binary sync protocol, not just in the UI.
 
-## Why a recruiter should look at this in 60 seconds
+![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)
+![Next.js](https://img.shields.io/badge/Next.js-15-000000?logo=nextdotjs&logoColor=white)
+![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)
+![Yjs](https://img.shields.io/badge/Yjs-CRDT-F0DB4F)
+![Node.js](https://img.shields.io/badge/Node.js-20-5FA04E?logo=nodedotjs&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
+![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-3-06B6D4?logo=tailwindcss&logoColor=white)
 
-- **It's not a CRUD app dressed up as a project.** The hard problem is **distributed state** — concurrent edits from N clients across an unreliable network with no central authority. Canvasly solves it with a real CRDT (Yjs), not "last write wins" + a prayer.
-- **Performance is engineered, not accidental.** 60fps up to 5k shapes, 30fps up to 10k, via viewport culling, dirty-rect redraw, DPR-aware rendering, and a quadtree for hit-testing. Awareness (cursors) is throttled at the client, rate-limited at the server.
-- **Offline-first is the default**, not an afterthought. y-indexeddb persists every keystroke locally; reconnect runs the Yjs state-vector handshake and only ships missing updates both ways. Drop the WiFi, keep drawing, reconnect — the doc converges.
-- **The deploy is split for a reason.** Vercel functions can't hold WebSockets. The Next.js app is on Vercel; the realtime relay runs on Fly.io / Railway. Two artifacts, one monorepo, typed contracts shared via a workspace package.
-- **Role-based access is enforced at the WebSocket edge.** The realtime server verifies a short-lived JWT on every `upgrade` and rejects any token/room mismatch before a single message is read. The web app issues those JWTs only after checking the room ACL in Postgres.
+## Highlights
 
----
-
-## Skills demonstrated (maps to a senior fullstack / realtime engineer JD)
-
-| Skill | Where it lives |
-|---|---|
-| Conflict-free replicated data type (CRDT) integration end-to-end | [`apps/realtime/src/room.ts`](apps/realtime/src/room.ts), [`apps/web/src/lib/yjs/`](apps/web/src/lib/yjs/) |
-| WebSocket server with auth + awareness fan-out | [`apps/realtime/src/server.ts`](apps/realtime/src/server.ts) |
-| Per-user undo / redo (Yjs `UndoManager` scoped to local origin) | [`apps/web/src/lib/yjs/undo.ts`](apps/web/src/lib/yjs/undo.ts) |
-| Offline-first sync (y-indexeddb + reconnect state-vector handshake) | [`apps/web/src/lib/yjs/provider.ts`](apps/web/src/lib/yjs/provider.ts), [`offline/`](apps/web/src/lib/offline/) |
-| Snapshot + update-log persistence with debounce + GC | [`apps/realtime/src/persistence.ts`](apps/realtime/src/persistence.ts) |
-| Custom HTML Canvas 2D renderer (60fps, viewport culling, dirty-rect, quadtree) | [`apps/web/src/lib/canvas/`](apps/web/src/lib/canvas/) |
-| Awareness presence (multi-cursor, selection, follow-mode) | [`apps/web/src/lib/yjs/awareness.ts`](apps/web/src/lib/yjs/awareness.ts), [`apps/realtime/src/awareness.ts`](apps/realtime/src/awareness.ts) |
-| Short-lived JWT for WS upgrade, room ACL at the edge | [`apps/web/src/app/api/rooms/[slug]/token/route.ts`](apps/web/src/app/api/rooms/[slug]/token/route.ts), [`apps/realtime/src/auth.ts`](apps/realtime/src/auth.ts) |
-| Type-safe DB layer (Drizzle ORM + Postgres `bytea`) | [`packages/shared/src/db/schema.ts`](packages/shared/src/db/schema.ts) |
-| Monorepo with typed shared contracts (pnpm workspaces) | [`pnpm-workspace.yaml`](pnpm-workspace.yaml), [`packages/shared/`](packages/shared/) |
-| Production observability | Prometheus `/metrics` + Pino structured logs in the realtime server |
-| Split deploy (Vercel + Fly/Railway) for the right reasons | [`DEPLOY.md`](DEPLOY.md) |
-| Role-based access (owner / editor / viewer / anonymous-guest) | DB enum + JWT claim + UI gating + server-side gate |
-
----
+- **CRDT document model.** Each shape is a nested `Y.Map` inside a top-level `shapes` map, and z-order lives in a separate `Y.Array`. If one person moves a shape while another recolors it, both changes survive. See [`apps/web/src/lib/yjs/doc.ts`](apps/web/src/lib/yjs/doc.ts).
+- **A sync server I wrote myself, about 450 lines.** [`apps/realtime`](apps/realtime/src) speaks the y-websocket binary protocol using `ws` and `y-protocols`. It keeps active rooms in memory, rate-limits presence messages to 60 per second per connection, and writes a full-state snapshot to Postgres (`bytea`) after 50 updates or 2 seconds, whichever comes first.
+- **Access control at the socket.** The web app checks the room ACL in Postgres and signs a room-scoped HS256 JWT (`sub`, `room`, `role`) with `jose`. The realtime server verifies it during the HTTP upgrade and answers `401` before the WebSocket handshake completes. For viewers it drops every sync-step-2 and update message, so read-only access holds even against a modified client. See [`server.ts`](apps/realtime/src/server.ts) and [`room.ts`](apps/realtime/src/room.ts).
+- **Per-user undo.** Local edits are tagged with a `LOCAL_ORIGIN` symbol, and the `Y.UndoManager` only tracks that origin, so Ctrl+Z never reverts a teammate's work. See [`undo.ts`](apps/web/src/lib/yjs/undo.ts).
+- **Offline-first.** `y-indexeddb` loads the local copy before the socket connects. Edits made offline sync through the Yjs state-vector handshake on reconnect. A banner shows the reconnecting and offline states, and signing out clears the local room caches. See [`provider.ts`](apps/web/src/lib/yjs/provider.ts) and [`lib/offline`](apps/web/src/lib/offline).
+- **Custom Canvas 2D renderer.** A `requestAnimationFrame` loop runs outside React and redraws only when the document or viewport changes. It culls off-screen shapes with a quadtree and scales for `devicePixelRatio`. Hit-testing is rotation-aware, and each shape module provides both `draw` and `toSvg`. See [`lib/canvas`](apps/web/src/lib/canvas) and [`lib/shapes`](apps/web/src/lib/shapes).
+- **WebRTC calls without a signaling server.** Audio and video calls use a peer-to-peer mesh. Offers, answers and ICE candidates travel in Yjs awareness state over the existing socket. See [`lib/webrtc`](apps/web/src/lib/webrtc).
 
 ## Architecture
 
-```
-                           ┌─────────────────────────────┐
-                           │   Next.js 15 + NextAuth     │
-                           │   (Vercel — edge / nodejs)  │
-        Sign in  ────────► │                             │
-                           │  /sign-in    /dashboard     │
-                           │  /r/[slug]   /api/rooms/*   │  ──► Postgres (Neon)
-                           └──────────────┬──────────────┘       users, rooms,
-                                          │                       members,
-                                          │  POST /api/rooms      snapshots,
-                                          │       /:slug/token    update_log,
-                                          │  ──► short-lived JWT  audit_log
-                                          │
-                                          ▼  (claim: { sub, room, role })
-                           ┌─────────────────────────────┐
-   draw / move / undo ───► │  WSS upgrade (token + room) │
-                           │                             │
-                           │   Node ws + Yjs server      │
-                           │   (Fly.io / Railway)        │
-                           │                             │
-                           │   - verifyToken             │
-                           │   - room.addConnection      │
-                           │   - syncStep1 → client      │
-                           │   - relay updates to peers  │
-                           │   - awareness fan-out       │
-                           │   - debounce → snapshot ──► │ Postgres
-                           └─────────────────────────────┘
+```mermaid
+flowchart LR
+  subgraph browser["Browser"]
+    ui["React UI + Zustand"]
+    doc["Y.Doc"]
+    idb[("IndexedDB")]
+    canvas["Canvas 2D renderer"]
+    ui --> doc
+    doc --> canvas
+    doc <--> idb
+  end
 
-  Client side:  Yjs Doc  ◄──►  y-indexeddb (offline)  ◄──►  y-websocket (online)
-                   │
-                   ▼
-       custom Canvas 2D renderer  (viewport cull, dirty rect, quadtree hit-test)
+  subgraph web["apps/web (Next.js)"]
+    api["NextAuth + /api/rooms/*"]
+  end
+
+  subgraph rt["apps/realtime (Node + ws)"]
+    room["Room: in-memory Y.Doc + awareness"]
+  end
+
+  pg[("PostgreSQL")]
+
+  ui -->|"1. GET /api/rooms/:slug/token"| api
+  api -->|"ACL check"| pg
+  doc <-->|"2. WebSocket: Yjs sync + awareness"| room
+  room -->|"snapshots, update_log"| pg
 ```
 
-The two services share a typed contracts package — same Yjs message shapes, same JWT claims, same DB schema. Type errors in one app break the build in the other.
+Opening a room takes two steps. First the browser asks the Next.js app for a token: the app checks the room ACL and returns a JWT scoped to that room and role. Then the browser opens a WebSocket to the realtime server. The server verifies the token, loads the room's latest snapshot into memory if it isn't already there, and relays Yjs updates and presence between peers. Both apps import the Drizzle schema and JWT helpers from `packages/shared`, so the token format and table definitions exist in one place.
 
----
-
-## Real-time correctness: how the hard parts work
-
-### 1. Conflict-free concurrent editing
-Every shape lives in a `Y.Map` keyed by id. A shape's mutable properties (x, y, color, etc.) live in a *nested* `Y.Map` so fine-grained edits merge cleanly: Alice moves a rectangle while Bob recolors it → both edits land, neither is lost. Yjs replaces "who wrote last" with mathematical merge.
-
-### 2. Sub-100ms perceived latency
-- Local edit → optimistic render → Yjs update emitted same tick.
-- Update written to IndexedDB and the WebSocket in parallel.
-- Server relays to all peers in the room (binary `sync` message, no JSON).
-- Awareness (cursor positions) is throttled to ~20fps client-side, then rate-limited again on the server ([`AwarenessRateLimiter`](apps/realtime/src/awareness.ts)) so a noisy client can't drown out the room.
-
-### 3. Offline-first
-y-indexeddb persists every update locally. When the WebSocket reconnects, Yjs runs the standard **state-vector handshake**: each side sends what it has, only the missing updates flow, no full re-download. CRDT merge handles any concurrent offline edits with **no user-visible prompts** — the document just converges.
-
-### 4. Persistence model
-The realtime server keeps the document **in memory** for hot rooms. Updates are appended to `update_log` (`bytea`) on every receive. A debounce (every 50 updates or 2s, whichever first) collapses the log into a fresh row in `snapshots` and GCs old updates. New connections hydrate from the latest snapshot, then catch up with any post-snapshot updates. Room is GC'd from memory 5 seconds after the last peer disconnects.
-
-### 5. Per-user undo that doesn't undo your teammate
-Yjs `UndoManager` is scoped to a `LOCAL_ORIGIN` constant. Local edits are tagged with that origin; remote edits aren't. Cmd+Z only ever rolls back things you typed, regardless of how many people are in the room.
-
-### 6. Auth at the WebSocket edge
-The Next.js app mints a short-lived JWT with claims `{ sub, room, role }` only after checking the room's ACL in Postgres. The realtime server rejects the `upgrade` if (a) the JWT is missing/invalid or (b) the `?room=` query param doesn't match the JWT's `room` claim. Token/room confusion is structurally impossible — checked before a single message is read.
-
----
-
-## What's in the canvas
-
-Built as 12 first-class tools, hot-swappable through the toolbar or keyboard shortcut:
-
-| Tool | Shortcut | What it does |
-|---|---|---|
-| Select | `V` | Click / drag-rect to select; resize handles; rotate |
-| Pan | `H` / space-drag | Move the viewport |
-| Rectangle / Ellipse | `R` / `O` | Draw primitives with stroke + fill |
-| Line / Arrow / Connector | `L` / `A` | Lines and arrows; connectors snap to shape edges |
-| Pen | `P` | Free-hand strokes |
-| Text | `T` | In-place text editing |
-| Sticky | `S` | Coloured sticky notes |
-| Frame | `F` | Group/contain shapes |
-| Image | `I` | Drop or paste images |
-
-Plus: **Minimap**, **SnapGuides**, **ZoomControls**, **ContextMenu**, **CommandPalette** (cmd+k), **LayersPanel**, **HistoryPanel**, **ShortcutsHelp**, **ExportDialog** (PNG + SVG).
-
-And on the collaboration side: **CursorsOverlay** (live multi-cursor with name labels and stable per-user colours), **PresenceAvatars**, **Reactions** (drop emoji that float across everyone's screen), **CommentsPanel** (threaded comments anchored to shapes), **CallBar** + **CallTiles** (presence-aware call surface), **ConnectionBanner** (visible offline / catching-up state), **Follow mode** (jump-to-and-track another user's viewport).
-
----
-
-## Engineering decisions worth calling out
-
-| Decision | Why |
+| Endpoint | What it does |
 |---|---|
-| **Yjs over Automerge / OT** | Battle-tested in production whiteboards; broad protocol library (`y-protocols`, `y-websocket`, `y-indexeddb`) means I write *integration*, not a custom CRDT. |
-| **HTML Canvas 2D over WebGL** | For v1 with ≤ 10k shapes the bottleneck is JS, not GPU. Canvas 2D ships faster, debugs easier, and DPR-aware rendering is one line. WebGL is a v2 optimisation if/when the profile says so. |
-| **Custom WS server (not Liveblocks / Convex)** | Forces the deep work — auth at upgrade, awareness fan-out, snapshot debouncing, room lifecycle. Recruiters can read it; it's not a closed-source dependency. |
-| **Split deploy (Vercel + Fly)** | Vercel functions can't hold a long-lived WebSocket. Splitting is correct, not extra complexity. `DEPLOY.md` documents the exact why. |
-| **Short-lived JWT for WS upgrade** | The web app already knows who you are (NextAuth). The realtime server doesn't need a DB roundtrip on every connect — it verifies the signature and reads the claims. Auth at the edge. |
-| **Awareness rate limiter on the server** | A noisy client (laggy network, bug) could otherwise drown the room with cursor updates. Server-side limiter caps per-connection cursor frequency. |
-| **`bytea` snapshots, not JSON** | Yjs state is a binary CRDT structure. Storing it as `bytea` keeps writes small and reads exact. No JSON encoding round-trips, no schema drift. |
-| **Snapshot + update-log, not snapshot-only** | After a snapshot we still log new updates until the next debounce fires. New connections get `snapshot + replay(updates_after_snapshot)`, so they're current to within the last few hundred ms even if no snapshot has been taken recently. |
-| **5-second GC delay on empty rooms** | A user reloading the page shouldn't pay the cost of re-hydrating the room from Postgres. We hold the in-memory doc for 5s after the last disconnect. |
-| **Origin-tagged undo** | The only way per-user undo works in a CRDT world. Local edits carry `LOCAL_ORIGIN`; the `UndoManager` only tracks those. |
-| **Pino + Prometheus from day one** | `/metrics` on the realtime server exposes active rooms, connections, connect failures. Pino structured logs make connection lifecycles greppable. |
-
----
-
-## API surfaces
-
-### Web app (Next.js — REST + Server Actions)
-
-```
-POST   /api/auth/signin / signout / signout-purge   # NextAuth
-GET    /api/rooms                                   # public + my rooms
-POST   /api/rooms                                   # create a room
-GET    /api/rooms/mine                              # rooms I own or am a member of
-GET    /api/rooms/[slug]                            # room metadata
-GET    /api/rooms/[slug]/members                    # ACL (owner only)
-POST   /api/rooms/[slug]/members                    # invite by email + role
-GET    /api/rooms/[slug]/snapshots                  # version history (last 30d)
-POST   /api/rooms/[slug]/snapshots/[id]/restore     # roll back to a snapshot
-POST   /api/rooms/[slug]/token                      # mint short-lived JWT for WS upgrade
-```
-
-### Realtime server (WebSocket — binary Yjs messages)
-
-```
-WSS  /?token=<jwt>&room=<roomId>         # JWT-verified, room-match-required
-HTTP GET /healthz                        # liveness
-HTTP GET /metrics                        # Prometheus exposition format
-```
-
-Frames are standard `y-websocket` `sync` and `awareness` binary messages — see [`apps/realtime/src/room.ts`](apps/realtime/src/room.ts).
-
----
+| `POST /api/rooms` | Create a room, optionally from a template |
+| `GET /api/rooms/mine` | Rooms you own or belong to |
+| `PATCH` / `DELETE /api/rooms/:slug` | Rename, change visibility, delete (owner) |
+| `GET /api/rooms/:slug/members` | List members |
+| `POST` / `PATCH` / `DELETE /api/rooms/:slug/members` | Invite by email, change role, remove (owner) |
+| `GET /api/rooms/:slug/snapshots` | Latest 50 snapshots |
+| `POST /api/rooms/:slug/snapshots/:id/restore` | Restore a snapshot (owner or editor) |
+| `GET /api/rooms/:slug/token` | Room-scoped JWT for the socket, valid 4 hours |
+| `ws://<realtime>/<roomId>?token=…&room=…` | Yjs sync and awareness (binary) |
+| `GET /healthz`, `GET /metrics` (realtime) | Liveness and Prometheus text metrics |
 
 ## Tech stack
 
-| Layer | Tech | Notes |
-|---|---|---|
-| Frontend | Next.js 15 (App Router), React 19, TypeScript, Tailwind, shadcn-style components | |
-| Auth | NextAuth 5.0 beta (Google + dev creds + email) | dev creds gated behind `DEV_CREDENTIALS_LOGIN` |
-| Canvas | HTML Canvas 2D + custom renderer | viewport culling, dirty-rect, quadtree hit-test, DPR-aware |
-| CRDT | Yjs + `y-websocket` + `y-indexeddb` + `y-protocols` | the heart of the realtime story |
-| Realtime server | Node 20 + `ws` + Yjs server hooks | single binary, ~600 LoC |
-| DB | Postgres + Drizzle ORM | `bytea` for binary Yjs state |
-| State (UI) | Zustand | small, ergonomic, no Redux ceremony |
-| Validation | Zod | shared between client and server via `packages/shared` |
-| Logging / metrics | Pino + Prometheus exposition | `/metrics`, `/healthz` |
-| Build | pnpm workspaces, TypeScript project refs | one install, parallel dev |
-| Deploy | Vercel (web) + Fly.io / Railway (realtime) + Neon (Postgres) | the right split for the architecture |
+| Layer | Tech |
+|---|---|
+| Web app | Next.js 15 (App Router), React 19, TypeScript |
+| UI | Tailwind CSS 3, Radix UI Dialog, lucide-react |
+| Client state | Zustand 5 |
+| Collaboration | Yjs, y-websocket, y-indexeddb, y-protocols |
+| Rendering | HTML Canvas 2D, custom renderer (no canvas library) |
+| Calls | WebRTC mesh (browser APIs, STUN only) |
+| Auth | NextAuth v5 beta, JWT sessions; optional Google OAuth; dev-only email + password (bcryptjs) |
+| Realtime server | Node.js, ws, y-protocols, lib0, Pino |
+| Database | PostgreSQL 16 (Docker Compose), Drizzle ORM + drizzle-kit migrations |
+| Validation and tokens | Zod, jose |
+| Tooling | pnpm workspaces, tsx |
 
----
+## Features
 
-## Run it locally
+**Canvas**
+- 12 tools, each with a one-key shortcut: select `V`, pan `H`, rectangle `R`, ellipse `O`, line `L`, arrow `A`, connector `C`, pen `P`, text `T`, sticky note `S`, frame `F`, image `I`.
+- Click, Shift-click or drag a marquee to select. Move, resize and rotate (Shift snaps to 15°), with snap guides to other shapes' edges and centers.
+- Connectors attach to shapes and follow them when they move. Dragging a frame moves the shapes inside it.
+- Group, duplicate, bring to front and send to back from the context menu, plus a layers panel.
+- Text and sticky notes render inline `**bold**` and `*italic*`.
+- Ctrl/Cmd + scroll zooms around the cursor (10% to 400%). Also: fit to content, a minimap you can click to jump, a command palette (Ctrl/Cmd+K) and a shortcut sheet (`?`).
+- Undo with Ctrl/Cmd+Z, redo with Ctrl/Cmd+Shift+Z.
 
-Requires Node ≥ 20, **pnpm**, and **Docker Desktop** (for local Postgres).
+**Collaboration**
+- Live cursors with names and a stable color per user. Cursor updates are throttled to 30 per second in the browser.
+- Presence avatars. Click one to follow that person's viewport.
+- Comments on a shape, stored in the shared Yjs document.
+- Emoji reactions that float up on everyone's screen.
+- Audio and video calls.
+
+**Rooms and access**
+- Sign-in is required. Roles are owner, editor and viewer. Rooms are private, unlisted or public, and signed-in non-members can view unlisted and public rooms.
+- New rooms can start from 8 templates (blank, retro, mind map, flowchart, kanban, user journey, SWOT, empathy map).
+- Owners can rename a room, change its visibility, invite by email, change roles, remove members and delete the room.
+- Version history lists recent snapshots and can restore one.
+
+**Export**
+- PNG (1x, 2x or 3x, optional transparent background) or SVG, for the whole canvas or the selection. Export runs in the browser.
+
+## Getting started
+
+**Prerequisites:** Node.js 20.6 or newer (the dev scripts use `--env-file`), pnpm 9, and Docker for the local Postgres.
 
 ```bash
-cp .env.example .env       # defaults match docker-compose.yml
-pnpm setup                 # install, start postgres, migrate, seed
-pnpm dev:realtime          # terminal 1 — :4000
-pnpm dev:web               # terminal 2 — :3000
+git clone https://github.com/mrmizan97/realtime-collaborative-whiteboard.git
+cd realtime-collaborative-whiteboard
+cp .env.example .env                   # defaults match docker-compose.yml
+pnpm run setup                         # install, start Postgres, generate + run migrations, seed
+pnpm --filter @canvasly/shared build   # the apps import this package from its dist/ output
 ```
 
-Open **http://localhost:3000/sign-in**.
+Use `pnpm run setup`, not `pnpm setup`. Plain `pnpm setup` is pnpm's own command for configuring `PNPM_HOME`.
 
-### Seeded accounts (dev only — `DEV_CREDENTIALS_LOGIN=true`)
+On Windows, `cmd.exe` needs `copy .env.example .env` instead of `cp`. The `setup` script also calls `sleep`, which `cmd.exe` doesn't have, so run the steps one at a time. Give Postgres a few seconds after `db:up`:
 
-| Role | Email | Password |
+```bash
+pnpm install
+pnpm db:up
+pnpm db:generate
+pnpm db:migrate
+pnpm db:seed
+```
+
+Start both servers in separate terminals (or run `pnpm dev` to start both in one):
+
+```bash
+pnpm dev:realtime   # ws://localhost:4000
+pnpm dev:web        # http://localhost:3000
+```
+
+Check that it worked: `curl http://localhost:4000/healthz` prints `ok`. Then open <http://localhost:3000/sign-in>.
+
+### Environment
+
+Both apps read the root `.env`.
+
+| Variable | Used by | Purpose |
 |---|---|---|
-| Admin | `admin@canvasly.dev` | `admin123` |
-| User | `alice@canvasly.dev` | `user123` |
-| User | `bob@canvasly.dev` | `user123` |
-| User | `carol@canvasly.dev` | `user123` |
+| `DATABASE_URL` | web, realtime, db scripts | Postgres connection (port 5432 in `docker-compose.yml`) |
+| `JWT_SECRET` | web, realtime | Signs and verifies room tokens. Must be the same for both apps |
+| `NEXTAUTH_URL`, `NEXTAUTH_SECRET`, `AUTH_TRUST_HOST` | web | NextAuth settings |
+| `DEV_CREDENTIALS_LOGIN` | web | `true` turns on email + password login for the seeded users. Use it for local dev only |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | web | Optional. Turns on Google sign-in |
+| `NEXT_PUBLIC_REALTIME_URL` | web | Socket URL (default `ws://localhost:4000`) |
+| `REALTIME_PORT` | realtime | Listen port (default `4000`) |
 
-### Seeded rooms
+`.env.example` also lists `EMAIL_SERVER`, `EMAIL_FROM` and `REALTIME_ORIGIN`, but no code reads them yet.
 
-| Slug | Visibility | Owner | Members |
+### Seeded data (local dev only)
+
+| Account | Password |
+|---|---|
+| `admin@canvasly.dev` (admin) | `admin123` |
+| `alice@canvasly.dev`, `bob@canvasly.dev`, `carol@canvasly.dev` | `user123` |
+
+To change these defaults, set `SEED_ADMIN_PASSWORD` and `SEED_USER_PASSWORD` before you run `pnpm db:seed`.
+
+| Room | Visibility | Owner | Members |
 |---|---|---|---|
 | `/r/team-retro` | unlisted | admin | alice (editor), bob (editor), carol (viewer) |
 | `/r/design-sprint` | private | alice | admin (editor), bob (viewer) |
-| `/r/public-demo` | public | admin | anyone with the link can view |
+| `/r/public-demo` | public | admin | none, so other signed-in users get viewer access |
 
-Each room is pre-populated with a few shapes (binary Yjs snapshot in `snapshots`), so the canvas isn't empty on first open.
+**Try it:**
+1. Sign in as admin in one browser and as alice in another (or a private window). Open `/r/team-retro` in both.
+2. Draw in one window and watch the other update.
+3. Stop `pnpm dev:realtime` and keep drawing in both windows. The banner switches to "Reconnecting…".
+4. Start the server again. Both windows sync and end up with the same board.
+5. Sign in as carol (viewer). The toolbar locks the drawing tools, and the server drops any write she sends.
 
-### Multi-user test (the demo that sells it)
+### Useful scripts
 
-1. Browser A → sign in as `admin@canvasly.dev` → go to `/r/team-retro`.
-2. Browser B (or incognito) → sign in as `alice@canvasly.dev` → same room.
-3. Draw, move, edit — see updates in both tabs.
-4. Kill `pnpm dev:realtime` — keep drawing in both tabs (the **ConnectionBanner** turns yellow).
-5. Restart `pnpm dev:realtime` — both tabs catch up, no edits lost, no duplicates.
+| Command | What it does |
+|---|---|
+| `pnpm dev` | Run the web and realtime dev servers together |
+| `pnpm build` | Build every workspace |
+| `pnpm db:up` / `pnpm db:down` | Start or stop the Postgres container |
+| `pnpm db:migrate` | Apply Drizzle migrations |
+| `pnpm db:seed` | Insert or refresh the seed users and rooms |
+| `pnpm db:reset` | Delete all rows from every table |
+| `pnpm db:studio` | Open Drizzle Studio |
 
-That last step — offline edits converging on reconnect, no prompts, no data loss — is the whole point.
+## Tests
 
----
+There is no automated test suite yet. Playwright end-to-end tests are planned (see the milestones in [`BRD.md`](BRD.md)). For now, the type check covers every workspace:
+
+```bash
+pnpm typecheck
+```
 
 ## Project structure
 
 ```
-collaborative-whiteboard/
-├── README.md                                   # ← you are here
-├── BRD.md                                      # business requirements + non-goals
-├── DEPLOY.md                                   # why the split deploy + how
-├── docker-compose.yml                          # local Postgres
-├── pnpm-workspace.yaml                         # web + realtime + shared
+.
 ├── apps/
-│   ├── web/                                    # Next.js 15 — auth, UI, REST API
-│   │   ├── middleware.ts                       # NextAuth session forwarding
-│   │   └── src/
-│   │       ├── app/
-│   │       │   ├── (app)/dashboard/            # rooms list
-│   │       │   ├── (app)/r/[slug]/             # the canvas page
-│   │       │   ├── api/auth/[...nextauth]/     # NextAuth
-│   │       │   └── api/rooms/                  # rooms CRUD + token mint
-│   │       ├── components/
-│   │       │   ├── canvas/                     # Canvas, SelectionHandles, SnapGuides, Minimap, …
-│   │       │   ├── collab/                     # CursorsOverlay, Comments, Reactions, CallBar, …
-│   │       │   ├── panels/                     # CommandPalette, LayersPanel, HistoryPanel, …
-│   │       │   └── toolbar/                    # Toolbar.tsx
-│   │       ├── hooks/useCanvas.ts              # boot providers + tools + renderer
-│   │       ├── lib/
-│   │       │   ├── canvas/                     # custom renderer, tools, viewport, hit-test
-│   │       │   ├── yjs/                        # provider, doc, awareness, undo, colors
-│   │       │   ├── offline/                    # connection status + queue
-│   │       │   └── export/                     # PNG + SVG export
-│   │       └── stores/                         # Zustand stores (viewport, tool, awareness, …)
-│   └── realtime/                               # Node ws + Yjs relay
-│       └── src/
-│           ├── server.ts                       # http + ws upgrade with JWT verify
-│           ├── room.ts                         # in-memory Y.Doc + sync + awareness fan-out
-│           ├── persistence.ts                  # snapshot + update-log + debounced write
-│           ├── awareness.ts                    # createAwareness + rate limiter
-│           ├── auth.ts                         # verifyToken (JWT, room claim)
-│           ├── metrics.ts                      # Prometheus exposition
-│           └── logger.ts                       # Pino
-└── packages/
-    └── shared/
-        ├── drizzle/                            # generated SQL migrations
-        └── src/
-            ├── db/schema.ts                    # users, rooms, members, snapshots, update_log, audit_log
-            ├── jwt.ts                          # sign / verify (web mints, realtime verifies)
-            ├── password.ts                     # bcrypt helpers (dev creds only)
-            ├── zod/                            # shared validation schemas
-            └── scripts/                        # seed, reset
+│   ├── web/            # Next.js app: pages, room API, auth, canvas, Yjs client, WebRTC
+│   └── realtime/       # Node ws server: Yjs sync, presence, snapshots, metrics
+├── packages/
+│   └── shared/         # Drizzle schema + migrations, Zod schemas, JWT helpers, seed scripts
+├── context/            # per-domain design notes (backend/, frontend/)
+├── BRD.md              # requirements, non-functional targets, milestones
+├── docker-compose.yml  # local Postgres 16
+└── .env.example
 ```
 
----
+## Design decisions and trade-offs
 
-## What I'd build next
+- **Yjs instead of OT or a hosted sync service.** Yjs handles the merge logic. Using `y-protocols` directly keeps the server small, and it can inspect every message. That is how viewer writes get dropped.
+- **A separate socket server.** Next.js route handlers are request/response. Long-lived sockets and in-memory documents run in their own Node process, so the web app stays stateless.
+- **A signed token instead of database lookups on connect.** The realtime server never queries users or members. It trusts the JWT. The trade-off: a role change takes effect the next time the user opens the room, and the 4-hour token isn't refreshed while the page stays open.
+- **Full-state snapshots in `bytea`.** A snapshot is just `Y.encodeStateAsUpdate(doc)`, and history is the list of snapshot rows. The trade-off: every snapshot stores the whole document, and old rows aren't pruned yet. Images are stored inline as data URLs, which makes snapshots bigger.
+- **Canvas 2D over DOM/SVG or WebGL.** One draw function per shape type serves both the live canvas and PNG export.
+- **Known gaps:**
+  - Every update is appended to `update_log`, but a cold start loads only the latest snapshot. The log isn't replayed.
+  - Restore writes an old snapshot as the newest row. Yjs merges instead of overwriting, so a client that still has newer state in IndexedDB will bring that state back when it reconnects.
+  - The realtime server runs as a single node.
 
-These extend the same architecture without re-thinking it:
+### What I'd do next
 
-- **Cursor chat** — short messages anchored to the cursor (awareness payload, ephemeral, no persistence).
-- **Voice rooms** — wire WebRTC mesh into the existing presence channel (CallBar/CallTiles UI is already there).
-- **AI assist** — Claude/GPT-powered "explain this diagram" + shape generation from a text prompt. Calls would route through the web app, not the realtime server.
-- **History scrubber** — visual timeline over the `snapshots` table; drag to play back the room.
-- **Mobile-friendly toolbar** — collapse to a long-press radial menu on touch.
+These come from the plans in the repo:
 
-Each one fits the existing layering: web app for UI + auth-bound REST, realtime for anything that needs the doc, shared package for contracts.
+- Replay `update_log` when a room loads, and do the snapshot write and log cleanup in one transaction ([`context/backend/persistence.md`](context/backend/persistence.md)).
+- Scale the realtime server past one node with Redis pub/sub fan-out and sticky routing ([`context/backend/realtime.md`](context/backend/realtime.md)).
+- Add Playwright end-to-end tests, error tracking and a performance pass against the targets in [`BRD.md`](BRD.md) (milestone M6).
 
----
+The per-domain notes in [`context/`](context/README.md) were written while planning. Where they differ from the code, the code is current.
 
-## A note on craft
+## Author
 
-A lot of "whiteboard project" portfolios stop at "you can draw rectangles and someone else sees them." This one tries to prove the parts that go wrong in production:
-
-- Offline edits converge **without prompts** because the CRDT does the work.
-- Per-user undo works **across collaborators** because `UndoManager` is origin-scoped.
-- WebSocket upgrades are **rejected before any message is read** if the token or room claim is wrong.
-- Awareness storms are **bounded by a server-side rate limiter**, not just trust.
-- Snapshots are **debounced** so a noisy room doesn't hammer Postgres.
-- The realtime server has **`/healthz` and `/metrics`** because nobody runs a service without them.
-
-If you're hiring for someone who can build real-time multiplayer software that doesn't fall over the first time two people edit the same shape, this is what that looks like.
-
----
-
-## License
-
-ISC.
+Built by [@mrmizan97](https://github.com/mrmizan97).
